@@ -11,7 +11,7 @@ export function crc32(bytes) {
   return (value ^ 0xffffffff) >>> 0;
 }
 function safePath(path) {
-  return /^(data\/[a-z0-9-]+\.json|audio\/[a-zA-Z0-9_-]+\.(mp3|m4a))$/.test(path);
+  return /^(data\/[a-z0-9-]+\.json|audio\/[a-zA-Z0-9_-]+\.(mp3|m4a|wav))$/.test(path);
 }
 export const SCHEMA_VERSION = 2;
 // Optional furigana: "{本|ほん}を　{読|よ}みます。" — each {base|reading} puts the kana reading over its kanji.
@@ -39,13 +39,35 @@ const RANGE_EPSILON = 0.001;
 export function trackRange(track) {
   return { start: Number.isFinite(track?.start) ? track.start : 0, end: Number.isFinite(track?.end) ? track.end : track?.duration };
 }
+// 初级 2: the second edition changed some sentences, and only the old recording exists for 文型/例文.
+// track.clips = true plays only the lines that have times (the old recording also holds sentences the book no longer has).
+// line.unrecorded = true has no sound; track.unrecorded = true is a whole group without sound (no src).
+export function hasSound(track) { return !!track && track.unrecorded !== true; }
+export function clipsOf(track) {
+  if (!track?.clips) return null;
+  let at = 0;
+  return track.lines.flatMap((line, lineIndex) => {
+    if (line.unrecorded === true) return [];
+    const clip = { lineIndex, start: line.start, end: line.end, at }; at += line.end - line.start;
+    return [clip];
+  });
+}
+export function playLength(track) {
+  if (!hasSound(track)) return 0;
+  const clips = clipsOf(track);
+  if (clips) return clips.reduce((sum, clip) => sum + clip.end - clip.start, 0);
+  const range = trackRange(track);
+  return range.end - range.start;
+}
 export function mediaType(path) {
   if (/\.mp3$/.test(path)) return 'audio/mpeg';
   if (/\.m4a$/.test(path)) return 'audio/mp4';
+  if (/\.wav$/.test(path)) return 'audio/wav';
   if (/\.json$/.test(path)) return 'application/json';
   throw new Error(`不支持的课程文件类型：${path}`);
 }
 function audioContainer(bytes) {
+  if (bytes.length >= 12 && String.fromCharCode(...bytes.subarray(0, 4)) === 'RIFF' && String.fromCharCode(...bytes.subarray(8, 12)) === 'WAVE') return 'audio/wav';
   if (bytes.length >= 12 && String.fromCharCode(...bytes.subarray(4, 8)) === 'ftyp') return 'audio/mp4';
   if (bytes.length >= 3 && String.fromCharCode(...bytes.subarray(0, 3)) === 'ID3') return 'audio/mpeg';
   if (bytes.length >= 4 && bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0 && (bytes[1] & 0x18) !== 0x08 && (bytes[1] & 0x06) && (bytes[2] & 0x0c) !== 0x0c) return 'audio/mpeg';
@@ -93,6 +115,10 @@ export function validateLesson(lesson) {
   const used = new Set(), ids = new Set(), shared = new Map();
   for (const [index, track] of lesson.tracks.entries()) {
     if (!track || track.type !== TRACK_TYPES[index]) throw new Error('课程顺序必须是文型、例文、会话，不能包含问题音频。');
+    if (track.unrecorded !== undefined || track.clips !== undefined) {
+      if (track.type === 'conversation' || ![undefined, true].includes(track.unrecorded) || ![undefined, true].includes(track.clips) || track.unrecorded && track.clips) throw new Error(`曲目录音标记不正确：${track.title || track.type}`);
+    }
+    if (track.unrecorded === true) { validateSilentTrack(track, ids); continue; }
     if (typeof track.src !== 'string' || !safePath(track.src) || !track.src.startsWith('audio/')) throw new Error(`音频路径不正确：${track.src || '未提供文件名'}`);
     if (typeof track.id !== 'string' || !track.id.trim() || ids.has(track.id) || typeof track.title !== 'string' || !track.title.trim() || !/^[a-f0-9]{64}$/i.test(track.sha256) || !Number.isFinite(track.duration) || track.duration <= 0) throw new Error(`曲目资料不完整：${track.src}`);
     ids.add(track.id);
@@ -110,17 +136,41 @@ export function validateLesson(lesson) {
     if (!Array.isArray(track.lines) || !track.lines.length || track.lines.length > 1000) throw new Error(`缺少逐句文本：${track.title}`);
     let previous;
     for (const line of track.lines) {
-      if (!line || typeof line.ja !== 'string' || !line.ja.trim() || line.ja.length > 3000 || (line.zh !== undefined && (typeof line.zh !== 'string' || line.zh.length > 3000)) || (line.speaker !== undefined && (typeof line.speaker !== 'string' || line.speaker.length > 100))) throw new Error(`逐句日语或译文不正确：${track.title}`);
-      if (line.ruby !== undefined && !rubyMatches(line.ruby, line.ja)) throw new Error(`假名注音与日语原文不一致：${track.title}「${line.ja}」`);
+      validateLineText(line, track);
+      if (line.unrecorded !== undefined) {
+        if (line.unrecorded !== true || !track.clips) throw new Error(`句子录音标记不正确：${track.title}「${line.ja}」`);
+        if ('start' in line || 'end' in line) throw new Error(`未录音句子不能带时间：${track.title}「${line.ja}」`);
+        continue;
+      }
       if (!Number.isFinite(line.start) || !Number.isFinite(line.end) || line.start < 0 || line.start >= line.end || line.end > track.duration) throw new Error(`句子时间范围不正确：${track.title}`);
       if (line.start < range.start - RANGE_EPSILON || line.end > range.end + RANGE_EPSILON) throw new Error(`句子超出本组的时间范围：${track.title}「${line.ja}」`);
       // Boundary timestamps can differ by a few milliseconds; speech-sized overlaps are invalid.
-      if (previous && (line.start < previous.start || line.start < previous.end - 0.03)) throw new Error(`句子时间存在重叠或顺序错误：${track.title}`);
+      if (!track.clips && previous && (line.start < previous.start || line.start < previous.end - 0.03)) throw new Error(`句子时间存在重叠或顺序错误：${track.title}`);
       previous = line;
+    }
+    if (track.clips) {
+      // Clips play in book order, which may differ from the recording's order; they still must not overlap.
+      const recorded = track.lines.filter(line => line.unrecorded !== true).sort((a, b) => a.start - b.start);
+      if (!recorded.length) throw new Error(`这一组没有任何有录音的句子：${track.title}`);
+      if (recorded.some((line, at) => at && line.start < recorded[at - 1].end - 0.03)) throw new Error(`句子时间存在重叠或顺序错误：${track.title}`);
     }
   }
   if (lesson.vocabulary !== undefined) validateVocabulary(lesson.vocabulary, used);
   return lesson;
+}
+function validateLineText(line, track) {
+  if (!line || typeof line.ja !== 'string' || !line.ja.trim() || line.ja.length > 3000 || (line.zh !== undefined && (typeof line.zh !== 'string' || line.zh.length > 3000)) || (line.speaker !== undefined && (typeof line.speaker !== 'string' || line.speaker.length > 100))) throw new Error(`逐句日语或译文不正确：${track.title}`);
+  if (line.ruby !== undefined && !rubyMatches(line.ruby, line.ja)) throw new Error(`假名注音与日语原文不一致：${track.title}「${line.ja}」`);
+}
+function validateSilentTrack(track, ids) {
+  if (typeof track.id !== 'string' || !track.id.trim() || ids.has(track.id) || typeof track.title !== 'string' || !track.title.trim() ||
+      ['src', 'sha256', 'duration', 'start', 'end'].some(field => field in track)) throw new Error(`无录音的曲目资料不正确：${track.title || track.type}`);
+  ids.add(track.id);
+  if (!Array.isArray(track.lines) || !track.lines.length || track.lines.length > 1000) throw new Error(`缺少逐句文本：${track.title}`);
+  for (const line of track.lines) {
+    validateLineText(line, track);
+    if (line.unrecorded !== true || 'start' in line || 'end' in line) throw new Error(`未录音句子不能带时间：${track.title}「${line.ja}」`);
+  }
 }
 function validateVocabulary(vocabulary, usedPaths) {
   if (!vocabulary || !Array.isArray(vocabulary.audio) || vocabulary.audio.length > 120 ||
@@ -170,6 +220,8 @@ export function vocabularyAudioState(lesson) {
   return words.every(word => word.unrecorded === true) ? 'none' : 'recorded';
 }
 export function importedMessage(lesson) {
+  const partial = lesson.tracks?.some(track => !hasSound(track) || track.clips && track.lines.some(line => line.unrecorded === true));
+  if (partial) return `第 ${lesson.number} 课已导入，有录音的句子已可离线播放；其余标“暂无录音”。`;
   const ready = { empty: '文型、例文、会话已可离线播放。', none: '课文已可离线播放；单词暂无录音。', recorded: '单词与课文已可离线播放。' };
   return `第 ${lesson.number} 课已导入，${ready[vocabularyAudioState(lesson)]}`;
 }
@@ -181,7 +233,7 @@ export async function validatePackage(files) {
   const lesson = validateLesson(parsed);
   if (jsonFiles[0] !== `data/${lesson.id}.json`) throw new Error(`课程数据文件名应为 data/${lesson.id}.json。`);
   // A recording shared by two ranged groups appears once in the ZIP and is checked once.
-  const audio = [...new Map([...lesson.tracks, ...(lesson.vocabulary?.audio || [])].map(track => [track.src, track])).values()];
+  const audio = [...new Map([...lesson.tracks.filter(hasSound), ...(lesson.vocabulary?.audio || [])].map(track => [track.src, track])).values()];
   const expected = new Set([jsonFiles[0], ...audio.map(track => track.src)]);
   for (const track of audio) {
     const bytes = files.get(track.src);

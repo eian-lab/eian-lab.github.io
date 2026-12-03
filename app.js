@@ -1,17 +1,17 @@
-import { readStoredZip, validatePackage, formatTime, offlineSupport, nextAfterEnd, parseRuby, trackRange, vocabularyAudioState, importedMessage } from './core.js';
+import { readStoredZip, validatePackage, formatTime, offlineSupport, parseRuby, trackRange, vocabularyAudioState, importedMessage, hasSound, clipsOf, playLength } from './core.js';
 import { allLessons, getFile, saveLesson } from './storage.js';
 
 const $ = id => document.getElementById(id);
 const audio = $('audio');
 const BASE = new URL('./', import.meta.url);
-const APP_VERSION = '3.1.1';
-const REQUIRED_SHELL = [3, 1, 1];
+const APP_VERSION = '3.2.0';
+const REQUIRED_SHELL = [3, 2, 0];
 const INSTALL_URL = 'https://eian-lab.github.io/';
 const JA_SIZES = [['较小', 17], ['标准', 20], ['较大', 23], ['很大', 26], ['特大', 30]];
 const TILE_STOPS = ['#f7b6ce', '#d7c6f4', '#b6d3ff', '#a8e6df'];
 const POPOVER = typeof HTMLElement.prototype.showPopover === 'function';
 const BOOKS = [{ title: '大家的日本语 初级 1', short: '初级 1', from: 1, to: 25 }, { title: '大家的日本语 初级 2', short: '初级 2', from: 26, to: 50 }];
-const state = { lessons: [], lesson: null, track: 0, mode: 'lesson', bilingual: true, scope: 'lesson', wordIndex: null, panel: 'text', furigana: true, jaSize: 1, segment: null, seeking: false, shellReady: false, importing: false, books: BOOKS, totalLessons: 50 };
+const state = { lessons: [], lesson: null, track: 0, mode: 'lesson', bilingual: true, scope: 'lesson', wordIndex: null, clip: 0, panel: 'text', furigana: true, jaSize: 1, segment: null, seeking: false, shellReady: false, importing: false, books: BOOKS, totalLessons: 50 };
 let registration, lastSave = 0, selectionVersion = 0, sentenceTimer, metadataHandler, noticeTimer;
 let lineButtons = [], groupButtons = [], wordButtons = [];
 let npKey = '', npRows = [], npCurrent = -1, barKey = '', barNodes = [];
@@ -209,16 +209,40 @@ function adjacentWord(delta) {
 function currentLesson(lesson) {
   return lesson?.schemaVersion === 2 && lesson.tracks?.length === 3 && lesson.tracks.every((track, index) =>
     track.type === GROUPS[index] && Array.isArray(track.lines) && track.lines.length > 0 &&
-    track.lines.every(line => typeof line.ja === 'string' && Number.isFinite(line.start) && Number.isFinite(line.end) && line.end > line.start));
+    track.lines.every(line => typeof line.ja === 'string' && (line.unrecorded === true || Number.isFinite(line.start) && Number.isFinite(line.end) && line.end > line.start)));
 }
 // 初级 2: 文型 and 例文 can be two ranges of one recording. A group without start/end is its whole file.
 function currentTrack() { return state.lesson?.tracks[state.track]; }
 function isRanged(track) { return !!track && Number.isFinite(track.start) && Number.isFinite(track.end); }
-function groupRange() { const track = currentTrack(); return state.scope !== 'vocabulary' && isRanged(track) ? trackRange(track) : null; }
+// In a clips group the playing range is one sentence at a time; state.clip says which. See clipsOf in core.js.
+function groupClips() { return state.scope !== 'vocabulary' && !state.segment ? clipsOf(currentTrack()) : null; }
+function currentClip() { const clips = groupClips(); return clips ? clips[Math.min(state.clip, clips.length - 1)] : null; }
+function groupRange() { const clip = currentClip(); if (clip) return clip; const track = currentTrack(); return state.scope !== 'vocabulary' && isRanged(track) ? trackRange(track) : null; }
+function clipAt(clips, time) { const at = clips.findIndex(clip => time >= clip.start && time < clip.end - 0.05); return Math.max(0, at); }
+// Seek bar and lock screen use timeline units: seconds of the file, or for a clips group seconds of its sentences laid end to end.
+function timeline() {
+  const time = audio.currentTime || 0, clips = groupClips(), clip = currentClip();
+  if (clip) { const last = clips.at(-1); return { start: 0, end: last.at + last.end - last.start, position: clip.at + Math.max(0, Math.min(time, clip.end) - clip.start), origin: 0 }; }
+  const duration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : playbackResource()?.duration || 0, range = groupRange();
+  const start = state.segment ? state.segment.start : range ? range.start : 0, end = state.segment ? state.segment.end : range ? range.end : duration;
+  return { start, end, position: Math.max(start, Math.min(time, end)), origin: displayOrigin() };
+}
+function goToClip(index, offset = 0) {
+  const clip = groupClips()?.[index];
+  if (!clip) return;
+  state.clip = index; audio.currentTime = Math.min(clip.start + offset, clip.end - 0.02);
+}
+function firstPlayable(lesson, delta = 1) { const order = lesson.tracks.map((_, index) => index); if (delta < 0) order.reverse(); return order.find(index => hasSound(lesson.tracks[index])); }
+function nextPlayable(index, delta = 1) { for (let at = index + delta; at >= 0 && at < state.lesson.tracks.length; at += delta) if (hasSound(state.lesson.tracks[at])) return at; return null; }
 function nativeLoop() { return state.scope !== 'vocabulary' && state.mode === 'single' && !state.segment && !groupRange(); }
-function displayOrigin() { return state.scope === 'vocabulary' ? state.segment?.start || 0 : groupRange()?.start || 0; }
-function trackLength(track) { const range = trackRange(track); return range.end - range.start; }
-function totalDuration(lesson) { return lesson.tracks.reduce((sum, track) => sum + trackLength(track), 0); }
+function displayOrigin() { return state.scope === 'vocabulary' || currentTrack()?.clips ? state.segment?.start || 0 : groupRange()?.start || 0; }
+function totalDuration(lesson) { return lesson.tracks.reduce((sum, track) => sum + playLength(track), 0); }
+function recordedLines(track) { return track.lines.filter(line => line.unrecorded !== true).length; }
+function elapsedAt(track, time) {
+  const clips = clipsOf(track);
+  if (!clips) return time - trackRange(track).start;
+  const clip = clips[clipAt(clips, time)]; return clip.at + Math.max(0, Math.min(time, clip.end) - clip.start);
+}
 function groupName(track) { return GROUP_NAMES[track.type] || track.title; }
 function lessonTitle(lesson) { return lesson.subtitle || lesson.title; }
 function lessonSummary(lesson) {
@@ -300,7 +324,7 @@ function renderContinue() {
   $('continue-tile').textContent = String(lesson.number);
   $('continue-eyebrow').textContent = `继续学习 · 第 ${lesson.number} 课`;
   $('continue-title').textContent = lessonTitle(lesson);
-  $('continue-detail').textContent = Number.isFinite(saved?.time) && saved.time > 0 ? `${groupName(track)} · 停在 ${formatTime(saved.time - trackRange(track).start)}` : '从文型开始';
+  $('continue-detail').textContent = hasSound(track) && Number.isFinite(saved?.time) && saved.time > 0 ? `${groupName(track)} · 停在 ${formatTime(elapsedAt(track, saved.time))}` : `从${groupName(lesson.tracks[firstPlayable(lesson)])}开始`;
   const playing = state.lesson === lesson && !audio.paused && !audio.ended && state.scope !== 'vocabulary';
   setIcon($('continue-play'), playing ? 'pause' : 'play');
   $('continue-play').setAttribute('aria-label', playing ? '暂停' : `继续播放第 ${lesson.number} 课`);
@@ -370,12 +394,12 @@ async function prepareLesson(lesson) {
   pausePlayback();
   const request = ++openingLesson;
   let sources;
-  try { sources = await readLessonFiles(lesson, [...lesson.tracks, ...(lesson.vocabulary?.audio || [])]); }
+  try { sources = await readLessonFiles(lesson, [...lesson.tracks.filter(hasSound), ...(lesson.vocabulary?.audio || [])]); }
   catch (reason) { if (request === openingLesson) throw reason; return false; }
   if (request !== openingLesson) return false;
   activateLesson(lesson, sources);
   const saved = preference(`position:v2:${lesson.id}`);
-  selectTrack(saved && Number.isInteger(saved.track) && saved.track >= 0 && saved.track < 3 ? saved.track : 0,
+  selectTrack(saved && Number.isInteger(saved.track) && hasSound(lesson.tracks[saved.track]) ? saved.track : firstPlayable(lesson),
     false, Number.isFinite(saved?.time) ? saved.time : 0, false, { scope: 'lesson' });
   const savedPanel = preference(`panel:${lesson.id}`);
   showStudyPanel(savedPanel === 'vocabulary' ? 'vocabulary' : 'text', false);
@@ -428,7 +452,7 @@ function renderVocabulary() {
 function restoreTextSelection() {
   if (!state.lesson) return;
   const saved = preference(`position:v2:${state.lesson.id}`);
-  selectTrack(Number.isInteger(saved?.track) && saved.track >= 0 && saved.track < 3 ? saved.track : state.track,
+  selectTrack(Number.isInteger(saved?.track) && hasSound(state.lesson.tracks[saved.track]) ? saved.track : state.track,
     false, Number.isFinite(saved?.time) ? saved.time : 0, false, { scope: 'group' });
 }
 async function prepareVocabularyPanel() {
@@ -479,6 +503,10 @@ function selectWord(index) {
   $('previous').setAttribute('aria-label', '上一个有录音的单词'); $('next').setAttribute('aria-label', '下一个有录音的单词');
   updateIndicators(); updateProgress(); updateMetadata(); playAudio();
 }
+function sentenceLabel(track, line, lineIndex) {
+  const words = `${groupName(track)}第 ${lineIndex + 1} 句：${line.ja}${state.bilingual && line.zh ? `，${line.zh}` : ''}`;
+  return line.unrecorded === true ? `${words}，暂无录音` : `播放${words}`;
+}
 function renderSections() {
   const container = $('learning-sections'); container.replaceChildren(); lineButtons = []; groupButtons = [];
   state.lesson.tracks.forEach((track, index) => {
@@ -492,8 +520,11 @@ function renderSections() {
       if (state.scope === 'group' && state.track === index && !state.segment && !audio.paused && !audio.ended) pausePlayback();
       else selectTrack(index, true, 0, true, { scope: 'group' });
     });
+    play.disabled = !hasSound(track);
     groupButtons.push(play);
-    heading.append(title, text('span', `${track.lines.length} 句 · ${formatTime(trackLength(track))}`, 'group-meta'), play);
+    const total = track.lines.length, recorded = recordedLines(track);
+    const meta = !recorded ? `${total} 句 · 暂无录音` : recorded < total ? `${total} 句 · ${recorded} 句有录音` : `${total} 句 · ${formatTime(playLength(track))}`;
+    heading.append(title, text('span', meta, 'group-meta')); if (recorded) heading.append(play);
     const numbered = track.type !== 'conversation';
     const lines = text('div', '', `card list sentence-list${numbered ? ' numbered' : ''}`);
     let pair = 0;
@@ -503,7 +534,8 @@ function renderSections() {
       const button = text('button', '', 'sentence-row'); button.type = 'button';
       if (track.type === 'examples') button.classList.add(follows ? 'pair-follow' : 'pair-start');
       button.dataset.track = String(index); button.dataset.line = String(lineIndex);
-      button.setAttribute('aria-label', `播放${groupName(track)}第 ${lineIndex + 1} 句：${line.ja}${state.bilingual && line.zh ? `，${line.zh}` : ''}`);
+      const silent = line.unrecorded === true; button.disabled = silent;
+      button.setAttribute('aria-label', sentenceLabel(track, line, lineIndex));
       const content = text('span', '', 'sentence-content');
       if (line.speaker) { const speaker = text('span', line.speaker, 'speaker'); if (track.type === 'conversation') speaker.lang = 'ja'; content.append(speaker); }
       content.append(japanese('span', line.ja, line.ruby, 'ja'));
@@ -512,12 +544,12 @@ function renderSections() {
         const note = text('span', '', 'line-note'); note.append(text('b', '说明'), text('span', line.note)); content.append(note);
       }
       if (numbered) button.append(text('span', track.type === 'patterns' ? String(lineIndex + 1) : follows ? '' : String(pair), 'sentence-mark'));
-      button.append(content, icon('speaker', 'now-icon'));
+      button.append(content, silent ? text('span', '暂无录音', 'word-status') : icon('speaker', 'now-icon'));
       button.addEventListener('click', () => selectTrack(index, true, line.start, true, { scope: 'sentence', lineIndex }));
       lines.append(button); lineButtons.push({ button, line, index, lineIndex });
     });
     section.append(heading, lines);
-    if (index === 0) section.append(text('p', '轻点任意一句，只播这一句。', 'footnote'));
+    if (index === 0) section.append(text('p', track.clips ? '轻点任意一句，只播这一句。文型、例文的声音来自旧版教材录音，只用了和本书文字相同的句子。' : hasSound(track) ? '轻点任意一句，只播这一句。' : '这一课的文型、例文暂无录音，会话可以点读。', 'footnote'));
     container.append(section);
   });
 }
@@ -532,7 +564,7 @@ function setBilingual(enabled) {
   state.bilingual = enabled; document.body.classList.toggle('japanese-only', !enabled);
   $('bilingual').setAttribute('aria-checked', String(enabled));
   for (const { row, index } of wordButtons) row.setAttribute('aria-label', wordAccessibleLabel(vocabularyWords()[index], playableWord(index)));
-  for (const { button, line, index, lineIndex } of lineButtons) button.setAttribute('aria-label', `播放${groupName(state.lesson.tracks[index])}第 ${lineIndex + 1} 句：${line.ja}${enabled && line.zh ? `，${line.zh}` : ''}`);
+  for (const { button, line, index, lineIndex } of lineButtons) button.setAttribute('aria-label', sentenceLabel(state.lesson.tracks[index], line, lineIndex));
   preference('bilingual', enabled); preference('vocabularyBilingual', enabled);
 }
 function buildSizeSteps() {
@@ -558,6 +590,7 @@ function setJaSize(index) {
 // Now Playing, mini player and indicators
 function currentLineIndex(track, settled = false) {
   if (state.segment && Number.isInteger(state.segment.lineIndex)) return state.segment.lineIndex;
+  if (track.clips && track === currentTrack()) { const clip = currentClip(); if (clip) return clip.lineIndex; }
   const time = audio.currentTime || 0;
   const inside = track.lines.findIndex(line => time >= line.start && time < line.end);
   if (inside >= 0 || !settled) return inside;
@@ -602,10 +635,12 @@ function renderNowPlaying() {
   box.append(text('p', groupName(track), 'np-section'));
   track.lines.forEach((line, index) => {
     const row = text('button', '', 'np-line'); row.type = 'button';
-    row.setAttribute('aria-label', `从这句播放：${line.ja}${state.bilingual && line.zh ? `，${line.zh}` : ''}`);
+    const silent = line.unrecorded === true; row.disabled = silent;
+    row.setAttribute('aria-label', `${silent ? '暂无录音' : '从这句播放'}：${line.ja}${state.bilingual && line.zh ? `，${line.zh}` : ''}`);
     if (line.speaker) { const speaker = text('span', line.speaker, 'speaker'); if (track.type === 'conversation') speaker.lang = 'ja'; row.append(speaker); }
     row.append(japanese('span', line.ja, line.ruby, 'ja'));
     if (line.zh) row.append(text('span', line.zh, 'zh'));
+    if (silent) row.append(text('span', '暂无录音', 'np-silent'));
     row.addEventListener('click', () => jumpToLine(index));
     box.append(row); npRows.push(row);
   });
@@ -621,7 +656,7 @@ function renderBars() {
   const key = `${npKey}|${state.segment ? `s${state.segment.start}` : 'all'}`;
   if (key === barKey) return;
   barKey = key; const bars = $('np-bars'); bars.replaceChildren();
-  const spans = vocabulary || state.segment ? [1] : track.lines.map(line => Math.max(0.3, line.end - line.start));
+  const spans = vocabulary || state.segment ? [1] : (clipsOf(track) || track.lines).map(line => Math.max(0.3, line.end - line.start));
   barNodes = spans.map(weight => { const bar = text('span', ''); bar.style.flexGrow = String(weight); bars.append(bar); return bar; });
 }
 function updateBars() {
@@ -630,6 +665,11 @@ function updateBars() {
   if (state.scope === 'vocabulary' || state.segment) {
     const start = state.segment?.start || 0, end = state.segment?.end || audio.duration || 1;
     barNodes[0].style.setProperty('--fill', `${Math.max(0, Math.min(100, 100 * (time - start) / Math.max(0.01, end - start)))}%`);
+    return;
+  }
+  const clips = groupClips();
+  if (clips) {
+    clips.forEach((clip, index) => barNodes[index]?.style.setProperty('--fill', `${index < state.clip ? 100 : index > state.clip ? 0 : Math.max(0, Math.min(100, 100 * (time - clip.start) / (clip.end - clip.start)))}%`));
     return;
   }
   state.lesson.tracks[state.track].lines.forEach((line, index) => {
@@ -665,12 +705,14 @@ function openNowPlaying() {
 function jumpToLine(lineIndex) {
   if (!currentLesson(state.lesson) || state.scope === 'vocabulary') return;
   const line = state.lesson.tracks[state.track].lines[lineIndex];
-  if (!line) return;
+  if (!line || line.unrecorded === true) return;
   if (state.segment || !Number.isFinite(audio.duration)) {
     selectTrack(state.track, true, line.start, true, { scope: state.scope === 'lesson' ? 'lesson' : 'group' });
     return;
   }
-  seekTo(line.start);
+  const clips = groupClips();
+  if (clips) { goToClip(clips.findIndex(clip => clip.lineIndex === lineIndex)); updateProgress(); armSentenceStop(); }
+  else seekTo(line.start);
   if (audio.paused || audio.ended) playAudio();
 }
 function updateIndicators() {
@@ -678,7 +720,7 @@ function updateIndicators() {
   updateModeHint();
   const playing = !audio.paused && !audio.ended;
   for (const { button, line, index, lineIndex } of lineButtons) {
-    const selected = state.scope !== 'vocabulary' && index === state.track && (state.segment ? state.segment.lineIndex === lineIndex : audio.currentTime >= line.start && audio.currentTime < line.end);
+    const selected = state.scope !== 'vocabulary' && index === state.track && line.unrecorded !== true && (state.segment ? state.segment.lineIndex === lineIndex : currentClip() ? currentClip().lineIndex === lineIndex : audio.currentTime >= line.start && audio.currentTime < line.end);
     button.classList.toggle('current-sentence', selected);
     if (selected) button.setAttribute('aria-current', 'true'); else button.removeAttribute('aria-current');
   }
@@ -746,7 +788,7 @@ function loadAudioSelection(track, start, version) {
   }
 }
 function selectTrack(index, play = false, start = 0, savePrevious = true, options = {}) {
-  if (!currentLesson(state.lesson) || !Number.isInteger(index) || index < 0 || index >= state.lesson.tracks.length) return;
+  if (!currentLesson(state.lesson) || !Number.isInteger(index) || !hasSound(state.lesson.tracks[index])) return;
   if (savePrevious) savePosition();
   audio.pause(); clearSelection();
   const version = selectionVersion, track = state.lesson.tracks[index];
@@ -754,9 +796,13 @@ function selectTrack(index, play = false, start = 0, savePrevious = true, option
   if (state.mode === 'repeat' && state.scope !== 'lesson') setMode('lesson');
   if (state.scope === 'sentence') {
     const line = track.lines[options.lineIndex];
-    if (!line) return;
+    if (!line || line.unrecorded === true) return;
     state.segment = { start: line.start, end: line.end, lineIndex: options.lineIndex, version, finishing: false };
     start = line.start;
+  } else if (track.clips) {
+    const clips = clipsOf(track); state.clip = clipAt(clips, start);
+    start = Math.max(clips[state.clip].start, Math.min(start, clips[state.clip].end));
+    if (start >= clips[state.clip].end - 0.05) start = clips[state.clip].start;
   } else if (isRanged(track) && !(start >= track.start && start < track.end - 0.05)) start = track.start;
   loadAudioSelection(track, start, version);
   audio.loop = nativeLoop();
@@ -770,12 +816,14 @@ function selectTrack(index, play = false, start = 0, savePrevious = true, option
 function startLesson(mode) {
   if (!currentLesson(state.lesson)) return;
   setMode(mode);
-  selectTrack(0, true, 0, true, { scope: 'lesson' });
+  selectTrack(firstPlayable(state.lesson), true, 0, true, { scope: 'lesson' });
 }
 function playAudio() {
   if (!currentLesson(state.lesson) || state.scope === 'vocabulary' && !selectedWord()) return;
   openingLesson++;
   if (!navigator.serviceWorker?.controller) { error('本机离线播放器尚未就绪，请联网重新打开 App 后再播放。'); return; }
+  const clips = groupClips();
+  if (clips && state.clip >= clips.length - 1 && audio.readyState >= 1 && audio.currentTime >= clips.at(-1).end - 0.01) goToClip(0); // Played to the end: start over.
   const range = groupRange();
   if (state.segment && audio.readyState >= 1 && (audio.currentTime >= state.segment.end - 0.01 || audio.currentTime < state.segment.start)) audio.currentTime = state.segment.start;
   else if (!state.segment && range && audio.readyState >= 1 && (audio.currentTime >= range.end - 0.01 || audio.currentTime < range.start)) audio.currentTime = range.start;
@@ -823,10 +871,11 @@ function finishSentence(version = selectionVersion) {
 }
 // A group ends at its file's end, or at its range end when 文型 and 例文 share a recording.
 function groupFinished() {
+  if (groupClips()) { if (state.mode === 'single') goToClip(0); }
   const start = groupRange()?.start || 0;
   if (state.mode === 'single') { audio.currentTime = start; if (audio.paused || audio.ended) playAudio(); else armSentenceStop(); return; }
   if (state.mode === 'repeat' && state.scope === 'lesson') { moveGroup(1); return; }
-  const next = state.scope === 'lesson' ? nextAfterEnd(state.track, state.lesson.tracks.length, state.mode) : null;
+  const next = state.scope === 'lesson' ? nextPlayable(state.track) : null;
   if (next !== null) { selectTrack(next, true, 0, true, { scope: 'lesson' }); return; }
   if (!audio.paused) pausePlayback();
   playbackWanted = false; savePosition();
@@ -836,7 +885,15 @@ let rangeFinishing = false;
 function finishRange() {
   if (!groupRange() || state.segment || rangeFinishing || audio.paused) return;
   rangeFinishing = true; clearTimeout(sentenceTimer);
-  try { groupFinished(); } finally { rangeFinishing = false; }
+  try {
+    const clips = groupClips();
+    if (clips && state.clip < clips.length - 1) {
+      const gap = clips[state.clip + 1].start - audio.currentTime;
+      if (gap >= -0.05 && gap <= 0.3) state.clip++; // The next sentence follows directly: keep playing without a seek.
+      else goToClip(state.clip + 1);
+      armSentenceStop();
+    } else groupFinished();
+  } finally { rangeFinishing = false; }
 }
 function armRangeStop() {
   const range = groupRange();
@@ -869,10 +926,7 @@ function updatePlayback() {
   if ('mediaSession' in navigator) { navigator.mediaSession.playbackState = state.lesson && (state.scope !== 'vocabulary' || selectedWord()) ? playing ? 'playing' : 'paused' : 'none'; updateMediaPosition(); }
 }
 function updateProgress() {
-  const duration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : playbackResource()?.duration || 0;
-  const range = groupRange(), origin = displayOrigin();
-  const start = state.segment ? state.segment.start : range ? range.start : 0, end = state.segment ? state.segment.end : range ? range.end : duration;
-  const position = Math.max(start, Math.min(audio.currentTime || 0, end));
+  const { start, end, position, origin } = timeline();
   if (!state.seeking) {
     $('seek').min = String(start); $('seek').max = String(end || 1); $('seek').value = String(position);
     $('elapsed').textContent = formatTime(position - origin);
@@ -893,27 +947,27 @@ function updateMetadata() {
 }
 function updateMediaPosition() {
   if (!navigator.mediaSession?.setPositionState || !Number.isFinite(audio.duration) || !audio.duration) return;
-  const range = groupRange(), start = displayOrigin();
-  const duration = state.scope === 'vocabulary' && state.segment ? state.segment.end - start : range ? range.end - range.start : audio.duration;
-  try { navigator.mediaSession.setPositionState({ duration, playbackRate: 1, position: Math.max(0, Math.min((audio.currentTime || 0) - start, duration)) }); } catch { /* Unsupported action must not disable playback. */ }
+  const line = timeline(), duration = state.scope !== 'vocabulary' && state.segment && !currentTrack()?.clips ? (groupRange() ? groupRange().end - groupRange().start : audio.duration) : line.end - line.origin;
+  try { navigator.mediaSession.setPositionState({ duration, playbackRate: 1, position: Math.max(0, Math.min(line.position - line.origin, duration)) }); } catch { /* Unsupported action must not disable playback. */ }
 }
 function seekTo(position) {
   if (!Number.isFinite(position) || !Number.isFinite(audio.duration)) return;
-  const range = groupRange();
-  const min = state.segment ? state.segment.start : range ? range.start : 0, max = state.segment ? state.segment.end : range ? range.end : audio.duration;
-  audio.currentTime = Math.max(min, Math.min(position, max)); updateProgress(); armSentenceStop();
+  const line = timeline(), target = Math.max(line.start, Math.min(position, line.end)), clips = groupClips();
+  if (clips) { const at = Math.max(0, clips.findLastIndex(clip => target >= clip.at)); goToClip(at, target - clips[at].at); }
+  else audio.currentTime = target;
+  updateProgress(); armSentenceStop();
 }
 function updateGroupNavigation() {
   if (!state.lesson || state.scope === 'vocabulary') return;
   const wraps = state.mode === 'repeat' && state.scope === 'lesson';
-  $('previous').disabled = !wraps && state.track === 0;
-  $('next').disabled = !wraps && state.track === state.lesson.tracks.length - 1;
+  $('previous').disabled = !wraps && nextPlayable(state.track, -1) === null;
+  $('next').disabled = !wraps && nextPlayable(state.track) === null;
 }
 function moveGroup(delta) {
   if (state.scope === 'vocabulary') { if (selectedWord()) { const next = adjacentWord(delta); if (next !== null) selectWord(next); } return; }
   if (!state.lesson) return;
-  const index = state.track + delta;
-  if (index >= 0 && index < state.lesson.tracks.length) {
+  const index = nextPlayable(state.track, delta);
+  if (index !== null) {
     selectTrack(index, true, 0, true, { scope: state.scope === 'lesson' ? 'lesson' : 'group' });
     return;
   }
@@ -928,14 +982,14 @@ function moveGroup(delta) {
     preference('recentLesson', target.id);
     if (!$('lesson-view').hidden) rememberOpenLesson(target);
   }
-  selectTrack(delta > 0 ? 0 : target.tracks.length - 1, true, 0, !changed, { scope: 'lesson' });
+  selectTrack(firstPlayable(target, delta), true, 0, !changed, { scope: 'lesson' });
   if (changed) { showStudyPanel('text', false); renderLibrary(); }
 }
 function installMediaActions() {
   if (!('mediaSession' in navigator)) return;
   const handlers = { play: playAudio, pause: pausePlayback, previoustrack: () => moveGroup(-1), nexttrack: () => moveGroup(1),
-    seekto: details => seekTo(details.seekTime + displayOrigin()), seekbackward: details => seekTo(audio.currentTime - (details.seekOffset || 10)),
-    seekforward: details => seekTo(audio.currentTime + (details.seekOffset || 10)), stop: () => { pausePlayback(); seekTo(state.segment ? state.segment.start : groupRange()?.start || 0); } };
+    seekto: details => seekTo(details.seekTime + timeline().origin), seekbackward: details => seekTo(timeline().position - (details.seekOffset || 10)),
+    seekforward: details => seekTo(timeline().position + (details.seekOffset || 10)), stop: () => { pausePlayback(); seekTo(timeline().start); } };
   for (const [action, callback] of Object.entries(handlers)) { try { navigator.mediaSession.setActionHandler(action, callback); } catch { /* Per-action support varies. */ } }
 }
 
@@ -1004,7 +1058,7 @@ async function importFile(file) {
     notice('正在保存到这台设备…', true);
     if (state.lesson?.id === lesson.id) { savePosition(); audio.pause(); clearSelection(); audio.removeAttribute('src'); audio.load(); releaseVocabularySources(); state.lesson = null; npKey = ''; barKey = ''; }
     await saveLesson(lesson, files);
-    for (const track of [...lesson.tracks, ...(lesson.vocabulary?.audio || [])]) if (!(await getFile(lesson.id, track.src))?.blob?.size) throw new Error(`音频未完整保存：${track.src}`);
+    for (const track of [...lesson.tracks.filter(hasSound), ...(lesson.vocabulary?.audio || [])]) if (!(await getFile(lesson.id, track.src))?.blob?.size) throw new Error(`音频未完整保存：${track.src}`);
     state.lessons = await allLessons(); preference('recentLesson', lesson.id); renderLibrary();
     try { showStorageState(await navigator.storage?.persist?.(), true); } catch { /* Saving succeeded even if persistence request is unavailable. */ }
     notice(importedMessage(lesson));
@@ -1084,7 +1138,7 @@ $('package-file').addEventListener('change', event => importFile(event.target.fi
 $('seek').addEventListener('input', () => {
   state.seeking = true; clearTimeout(sentenceTimer);
   const value = Number($('seek').value);
-  $('elapsed').textContent = formatTime(value - displayOrigin());
+  $('elapsed').textContent = formatTime(value - timeline().origin);
 });
 $('seek').addEventListener('change', () => { state.seeking = false; try { seekTo(Number($('seek').value)); } catch { error('暂时无法定位，请等待音频载入后重试。'); } savePosition(); });
 for (const event of ['pointercancel', 'touchcancel', 'blur']) $('seek').addEventListener(event, () => { if (state.seeking) { state.seeking = false; updateProgress(); armSentenceStop(); } });

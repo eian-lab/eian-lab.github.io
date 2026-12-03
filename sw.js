@@ -1,6 +1,6 @@
 import { getFile } from './storage.js';
 import { parseRange, mediaType } from './core.js';
-const VERSION = 'minna-shell-v3.1.1';
+const VERSION = 'minna-shell-v3.2.0';
 const ROOT = new URL('./', self.location.href);
 const SHELL = ['', 'app.css', 'app.js', 'core.js', 'storage.js', 'manifest.webmanifest', 'icon.svg', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png', 'data/catalog.json'];
 self.addEventListener('install', event => {
@@ -58,7 +58,7 @@ function navigationResponse(response) {
 }
 async function localMedia(request, relative) {
   if (!['GET', 'HEAD'].includes(request.method)) return new Response('Method not allowed', { status: 405 });
-  const match = /^__local\/(lesson-\d{2})\/(audio\/[a-zA-Z0-9_-]+\.(?:mp3|m4a)|data\/lesson-\d{2}\.json)$/.exec(relative);
+  const match = /^__local\/(lesson-\d{2})\/(audio\/[a-zA-Z0-9_-]+\.(?:mp3|m4a|wav)|data\/lesson-\d{2}\.json)$/.exec(relative);
   if (!match) return new Response('本机课程文件路径不正确。', { status: 400 });
   try {
     const record = await getFile(match[1], match[2]);

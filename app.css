@@ -180,7 +180,8 @@ rt { font-size: .55em; font-weight: 400; color: var(--label2); letter-spacing: 0
 .word-reading { display: block; font-size: .882rem; color: var(--label2); }
 .word-zh { display: block; margin-top: 1px; font-size: .882rem; line-height: 1.42; color: var(--label2); overflow-wrap: anywhere; }
 .word-row.current-sentence .word-ja { color: var(--accent); }
-.word-row:disabled { cursor: default; }
+.word-row:disabled, .sentence-row:disabled { cursor: default; }
+.sentence-row .word-status { align-self: center; }
 .word-status { flex: none; padding: 4px 10px; border-radius: 12px; background: var(--fill); font-size: .765rem; color: var(--label2); }
 .notice-card { padding: 14px 16px; margin-bottom: 14px; }
 .notice-card p { margin: 0 0 10px; font-size: .882rem; line-height: 1.5; color: var(--label2); }
@@ -262,6 +263,7 @@ dialog { border: 0; padding: 0; margin: 0; max-width: none; max-height: none; co
 .np-line .speaker { color: var(--np-dim); font-size: .765rem; }
 .np-line .ja { font-size: var(--ja-size); line-height: 1.6; font-weight: 600; }
 .np-line rt { color: inherit; }
+.np-line .np-silent { display: block; margin-top: 2px; font-size: .765rem; }
 .np-line .zh { display: none; margin-top: 6px; font-size: 1rem; line-height: 1.4; color: var(--np-zh); }
 .np-line.current { color: var(--np-fg); }
 .np-line.current .ja { font-size: calc(var(--ja-size) + .353rem); font-weight: 700; }

@@ -1,11 +1,11 @@
-import { readStoredZip, validatePackage, formatTime, offlineSupport, nextAfterEnd, parseRuby, trackRange } from './core.js';
+import { readStoredZip, validatePackage, formatTime, offlineSupport, nextAfterEnd, parseRuby, trackRange, vocabularyAudioState, importedMessage } from './core.js';
 import { allLessons, getFile, saveLesson } from './storage.js';
 
 const $ = id => document.getElementById(id);
 const audio = $('audio');
 const BASE = new URL('./', import.meta.url);
-const APP_VERSION = '3.1.0';
-const REQUIRED_SHELL = [3, 1, 0];
+const APP_VERSION = '3.1.1';
+const REQUIRED_SHELL = [3, 1, 1];
 const INSTALL_URL = 'https://eian-lab.github.io/';
 const JA_SIZES = [['较小', 17], ['标准', 20], ['较大', 23], ['很大', 26], ['特大', 30]];
 const TILE_STOPS = ['#f7b6ce', '#d7c6f4', '#b6d3ff', '#a8e6df'];
@@ -404,9 +404,11 @@ function renderVocabulary() {
   const list = $('vocabulary-list'); list.replaceChildren(); wordButtons = [];
   const words = vocabularyWords();
   const recorded = words.filter((_, index) => playableWord(index)).length;
-  $('vocabulary-count').textContent = !words.length ? '' : recorded === words.length ? `${words.length} 个单词 ·` : `${words.length} 个单词 · ${recorded} 个可点读 ·`;
-  $('vocabulary-hint').textContent = !words.length ? '导入新版课程包后，可以在这里点词听原声。' : recorded === words.length ? '轻点一行，只听这个词的原声' : '轻点一行听原声，标注“暂无录音”的词不能点读';
-  $('vocabulary-update').hidden = words.length > 0 && recorded > 0;
+  // Every word is marked unrecorded: nothing to re-import, so say so once and skip the notice card.
+  const silent = vocabularyAudioState(state.lesson) === 'none';
+  $('vocabulary-count').textContent = !words.length ? '' : silent || recorded === words.length ? `${words.length} 个单词 ·` : `${words.length} 个单词 · ${recorded} 个可点读 ·`;
+  $('vocabulary-hint').textContent = !words.length ? '导入新版课程包后，可以在这里点词听原声。' : silent ? '暂无录音，可看假名和中文' : recorded === words.length ? '轻点一行，只听这个词的原声' : '轻点一行听原声，标注“暂无录音”的词不能点读';
+  $('vocabulary-update').hidden = words.length > 0 && (recorded > 0 || silent);
   list.hidden = !words.length;
   $('vocabulary-update-message').textContent = words.length ? '当前词表暂无可点读录音。请选择包含单词原声的新版课程包。' : '这个课程包还没有单词点读。重新选择含单词的课程包，即可保留课文并加入词表。';
   words.forEach((word, index) => {
@@ -1005,7 +1007,7 @@ async function importFile(file) {
     for (const track of [...lesson.tracks, ...(lesson.vocabulary?.audio || [])]) if (!(await getFile(lesson.id, track.src))?.blob?.size) throw new Error(`音频未完整保存：${track.src}`);
     state.lessons = await allLessons(); preference('recentLesson', lesson.id); renderLibrary();
     try { showStorageState(await navigator.storage?.persist?.(), true); } catch { /* Saving succeeded even if persistence request is unavailable. */ }
-    notice(`第 ${lesson.number} 课已导入，${lesson.vocabulary?.words?.length ? '单词与课文' : '文型、例文、会话'}已可离线播放。`);
+    notice(importedMessage(lesson));
     await openLesson(state.lessons.find(saved => saved.id === lesson.id));
   } catch (reason) {
     notice('');

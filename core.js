@@ -163,6 +163,16 @@ function validateVocabulary(vocabulary, usedPaths) {
     if (!Number.isFinite(word.start) || !Number.isFinite(word.end) || word.start < 0 || word.start >= word.end || word.end > audio.duration) throw new Error(`词汇时间范围不正确：${word.ja}`);
   }
 }
+// How much of a lesson's word list has sound. 'none' = the words exist but the textbook audio has no recording for any of them.
+export function vocabularyAudioState(lesson) {
+  const words = lesson?.vocabulary?.words || [];
+  if (!words.length) return 'empty';
+  return words.every(word => word.unrecorded === true) ? 'none' : 'recorded';
+}
+export function importedMessage(lesson) {
+  const ready = { empty: '文型、例文、会话已可离线播放。', none: '课文已可离线播放；单词暂无录音。', recorded: '单词与课文已可离线播放。' };
+  return `第 ${lesson.number} 课已导入，${ready[vocabularyAudioState(lesson)]}`;
+}
 export async function validatePackage(files) {
   const jsonFiles = [...files.keys()].filter(path => path.startsWith('data/'));
   if (jsonFiles.length !== 1) throw new Error('每个课程包需要且只能包含一个 data/lesson-XX.json。');

@@ -122,7 +122,7 @@ button svg { pointer-events: none; }
 .lesson-row.legacy .tile { background: var(--fill); color: var(--label2); }
 .status-line { margin: 10px 4px 0; display: flex; align-items: center; gap: 6px; font-size: .765rem; color: var(--label2); }
 .status-line svg { width: 15px; height: 15px; }
-.pending-row { min-height: 64px; padding: 10px 12px 10px 16px; }
+.pending-row { min-height: 64px; padding: 10px 12px 10px 16px; --sep-left: 72px; }
 .welcome { margin-top: 28px; display: flex; flex-direction: column; align-items: center; text-align: center; }
 .welcome h2 { margin: 22px 0 0; font-size: 1.294rem; font-weight: 700; }
 .welcome > p { margin: 8px 12px 0; font-size: .882rem; line-height: 1.5; color: var(--label2); text-wrap: pretty; }

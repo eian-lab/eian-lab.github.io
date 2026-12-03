@@ -33,6 +33,12 @@ export function rubyMatches(ruby, japanese) {
   return Boolean(segments) && segments.map(segment => segment.text).join('') === japanese;
 }
 export const TRACK_TYPES = ['patterns', 'examples', 'conversation'];
+export const MAX_LESSON = 50;
+const RANGE_EPSILON = 0.001;
+// The playable part of a group: [start, end] seconds of its file; the whole file when no range is given.
+export function trackRange(track) {
+  return { start: Number.isFinite(track?.start) ? track.start : 0, end: Number.isFinite(track?.end) ? track.end : track?.duration };
+}
 export function mediaType(path) {
   if (/\.mp3$/.test(path)) return 'audio/mpeg';
   if (/\.m4a$/.test(path)) return 'audio/mp4';
@@ -82,22 +88,32 @@ export function readStoredZip(input) {
 }
 export function validateLesson(lesson) {
   if (lesson?.schemaVersion === 1) throw new Error('这是旧版课程包。请导入新版句子课程包，才能按句跟读。');
-  if (!lesson || lesson.schemaVersion !== SCHEMA_VERSION || !Number.isInteger(lesson.number) || lesson.number < 1 || lesson.number > 25 || lesson.id !== `lesson-${String(lesson.number).padStart(2, '0')}`) throw new Error('课程编号或数据版本不正确，请选择新版句子课程包。');
+  if (!lesson || lesson.schemaVersion !== SCHEMA_VERSION || !Number.isInteger(lesson.number) || lesson.number < 1 || lesson.number > MAX_LESSON || lesson.id !== `lesson-${String(lesson.number).padStart(2, '0')}`) throw new Error('课程编号或数据版本不正确，请选择新版句子课程包。');
   if (typeof lesson.title !== 'string' || !lesson.title.trim() || lesson.title.length > 100 || !Array.isArray(lesson.tracks) || lesson.tracks.length !== TRACK_TYPES.length) throw new Error('新版课程需要文型、例文、会话三个部分。');
-  const used = new Set(), ids = new Set();
+  const used = new Set(), ids = new Set(), shared = new Map();
   for (const [index, track] of lesson.tracks.entries()) {
     if (!track || track.type !== TRACK_TYPES[index]) throw new Error('课程顺序必须是文型、例文、会话，不能包含问题音频。');
     if (typeof track.src !== 'string' || !safePath(track.src) || !track.src.startsWith('audio/')) throw new Error(`音频路径不正确：${track.src || '未提供文件名'}`);
-    if (used.has(track.src)) throw new Error(`曲目引用了重复文件：${track.src}`);
-    used.add(track.src);
     if (typeof track.id !== 'string' || !track.id.trim() || ids.has(track.id) || typeof track.title !== 'string' || !track.title.trim() || !/^[a-f0-9]{64}$/i.test(track.sha256) || !Number.isFinite(track.duration) || track.duration <= 0) throw new Error(`曲目资料不完整：${track.src}`);
     ids.add(track.id);
+    // Optional start/end: this group is only [start, end] (seconds) of its file, e.g. 初级 2 文型 and 例文 in one recording.
+    const ranged = track.start !== undefined || track.end !== undefined;
+    if (ranged && !(Number.isFinite(track.start) && Number.isFinite(track.end) && track.start >= 0 && track.start < track.end && track.end <= track.duration + RANGE_EPSILON)) throw new Error(`曲目时间范围不正确：${track.title}`);
+    const range = trackRange(track);
+    if (used.has(track.src)) {
+      const others = shared.get(track.src);
+      if (!ranged || others.some(other => !other.ranged)) throw new Error(`曲目引用了重复文件：${track.src}。共用同一录音的各组都要标明 start、end。`);
+      if (others.some(other => other.track.sha256.toLowerCase() !== track.sha256.toLowerCase() || other.track.duration !== track.duration)) throw new Error(`共用录音的哈希或时长不一致：${track.src}`);
+      if (others.some(other => range.start < other.range.end - RANGE_EPSILON && other.range.start < range.end - RANGE_EPSILON)) throw new Error(`共用录音的时间范围重叠：${track.src}`);
+      others.push({ track, ranged, range });
+    } else { used.add(track.src); shared.set(track.src, [{ track, ranged, range }]); }
     if (!Array.isArray(track.lines) || !track.lines.length || track.lines.length > 1000) throw new Error(`缺少逐句文本：${track.title}`);
     let previous;
     for (const line of track.lines) {
       if (!line || typeof line.ja !== 'string' || !line.ja.trim() || line.ja.length > 3000 || (line.zh !== undefined && (typeof line.zh !== 'string' || line.zh.length > 3000)) || (line.speaker !== undefined && (typeof line.speaker !== 'string' || line.speaker.length > 100))) throw new Error(`逐句日语或译文不正确：${track.title}`);
       if (line.ruby !== undefined && !rubyMatches(line.ruby, line.ja)) throw new Error(`假名注音与日语原文不一致：${track.title}「${line.ja}」`);
       if (!Number.isFinite(line.start) || !Number.isFinite(line.end) || line.start < 0 || line.start >= line.end || line.end > track.duration) throw new Error(`句子时间范围不正确：${track.title}`);
+      if (line.start < range.start - RANGE_EPSILON || line.end > range.end + RANGE_EPSILON) throw new Error(`句子超出本组的时间范围：${track.title}「${line.ja}」`);
       // Boundary timestamps can differ by a few milliseconds; speech-sized overlaps are invalid.
       if (previous && (line.start < previous.start || line.start < previous.end - 0.03)) throw new Error(`句子时间存在重叠或顺序错误：${track.title}`);
       previous = line;
@@ -154,7 +170,8 @@ export async function validatePackage(files) {
   try { parsed = JSON.parse(decoder.decode(files.get(jsonFiles[0]))); } catch { throw new Error(`课程 JSON 无法读取：${jsonFiles[0]}`); }
   const lesson = validateLesson(parsed);
   if (jsonFiles[0] !== `data/${lesson.id}.json`) throw new Error(`课程数据文件名应为 data/${lesson.id}.json。`);
-  const audio = [...lesson.tracks, ...(lesson.vocabulary?.audio || [])];
+  // A recording shared by two ranged groups appears once in the ZIP and is checked once.
+  const audio = [...new Map([...lesson.tracks, ...(lesson.vocabulary?.audio || [])].map(track => [track.src, track])).values()];
   const expected = new Set([jsonFiles[0], ...audio.map(track => track.src)]);
   for (const track of audio) {
     const bytes = files.get(track.src);

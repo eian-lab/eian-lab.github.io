@@ -1,16 +1,17 @@
-import { readStoredZip, validatePackage, formatTime, offlineSupport, nextAfterEnd, parseRuby } from './core.js';
+import { readStoredZip, validatePackage, formatTime, offlineSupport, nextAfterEnd, parseRuby, trackRange } from './core.js';
 import { allLessons, getFile, saveLesson } from './storage.js';
 
 const $ = id => document.getElementById(id);
 const audio = $('audio');
 const BASE = new URL('./', import.meta.url);
-const APP_VERSION = '3.0.1';
-const REQUIRED_SHELL = [3, 0, 1];
+const APP_VERSION = '3.1.0';
+const REQUIRED_SHELL = [3, 1, 0];
 const INSTALL_URL = 'https://eian-lab.github.io/';
 const JA_SIZES = [['较小', 17], ['标准', 20], ['较大', 23], ['很大', 26], ['特大', 30]];
 const TILE_STOPS = ['#f7b6ce', '#d7c6f4', '#b6d3ff', '#a8e6df'];
 const POPOVER = typeof HTMLElement.prototype.showPopover === 'function';
-const state = { lessons: [], lesson: null, track: 0, mode: 'lesson', bilingual: true, scope: 'lesson', wordIndex: null, panel: 'text', furigana: true, jaSize: 1, segment: null, seeking: false, shellReady: false, importing: false, totalLessons: 25 };
+const BOOKS = [{ title: '大家的日本语 初级 1', short: '初级 1', from: 1, to: 25 }, { title: '大家的日本语 初级 2', short: '初级 2', from: 26, to: 50 }];
+const state = { lessons: [], lesson: null, track: 0, mode: 'lesson', bilingual: true, scope: 'lesson', wordIndex: null, panel: 'text', furigana: true, jaSize: 1, segment: null, seeking: false, shellReady: false, importing: false, books: BOOKS, totalLessons: 50 };
 let registration, lastSave = 0, selectionVersion = 0, sentenceTimer, metadataHandler, noticeTimer;
 let lineButtons = [], groupButtons = [], wordButtons = [];
 let npKey = '', npRows = [], npCurrent = -1, barKey = '', barNodes = [];
@@ -69,8 +70,10 @@ function rubyReading(ruby) {
   const segments = typeof ruby === 'string' ? parseRuby(ruby) : null;
   return segments ? segments.map(segment => segment.reading || segment.text).join('') : null;
 }
+// Each book runs the full 樱粉 → 薄荷青 gradient across its own lessons.
 function tileColor(number) {
-  const t = state.totalLessons > 1 ? Math.max(0, Math.min(1, (number - 1) / (state.totalLessons - 1))) : 0;
+  const book = state.books.find(item => number >= item.from && number <= item.to) || { from: 1, to: state.totalLessons };
+  const t = book.to > book.from ? Math.max(0, Math.min(1, (number - book.from) / (book.to - book.from))) : 0;
   const span = TILE_STOPS.length - 1, index = Math.min(Math.floor(t * span), span - 1), u = t * span - index;
   const a = TILE_STOPS[index], b = TILE_STOPS[index + 1], channel = (hex, at) => parseInt(hex.slice(at, at + 2), 16);
   return `rgb(${[1, 3, 5].map(at => Math.round(channel(a, at) + (channel(b, at) - channel(a, at)) * u)).join(', ')})`;
@@ -208,7 +211,14 @@ function currentLesson(lesson) {
     track.type === GROUPS[index] && Array.isArray(track.lines) && track.lines.length > 0 &&
     track.lines.every(line => typeof line.ja === 'string' && Number.isFinite(line.start) && Number.isFinite(line.end) && line.end > line.start));
 }
-function totalDuration(lesson) { return lesson.tracks.reduce((sum, track) => sum + track.duration, 0); }
+// 初级 2: 文型 and 例文 can be two ranges of one recording. A group without start/end is its whole file.
+function currentTrack() { return state.lesson?.tracks[state.track]; }
+function isRanged(track) { return !!track && Number.isFinite(track.start) && Number.isFinite(track.end); }
+function groupRange() { const track = currentTrack(); return state.scope !== 'vocabulary' && isRanged(track) ? trackRange(track) : null; }
+function nativeLoop() { return state.scope !== 'vocabulary' && state.mode === 'single' && !state.segment && !groupRange(); }
+function displayOrigin() { return state.scope === 'vocabulary' ? state.segment?.start || 0 : groupRange()?.start || 0; }
+function trackLength(track) { const range = trackRange(track); return range.end - range.start; }
+function totalDuration(lesson) { return lesson.tracks.reduce((sum, track) => sum + trackLength(track), 0); }
 function groupName(track) { return GROUP_NAMES[track.type] || track.title; }
 function lessonTitle(lesson) { return lesson.subtitle || lesson.title; }
 function lessonSummary(lesson) {
@@ -232,38 +242,52 @@ function recentLesson() {
   return state.lessons.find(lesson => lesson.id === id && currentLesson(lesson)) || null;
 }
 function renderLibrary() {
-  const list = $('lesson-list'); list.replaceChildren();
   const known = state.lessons.filter(lesson => lesson.number >= 1 && lesson.number <= state.totalLessons);
-  const imported = known.filter(currentLesson), setup = !!state.setup;
-  const recent = recentLesson();
+  const setup = !!state.setup, recent = recentLesson();
   $('welcome').hidden = setup || known.length > 0;
   $('welcome-install').hidden = standalone();
-  $('course-head').hidden = setup || !known.length; list.hidden = setup || !known.length;
-  $('course-count').textContent = `第二版 · 已导入 ${imported.length} 课，共 ${state.totalLessons} 课`;
-  for (const lesson of [...known].sort((a, b) => a.number - b.number)) {
-    const available = currentLesson(lesson);
-    const row = text('button', '', `lesson-row row${available ? '' : ' legacy'}`); row.type = 'button';
-    const tile = text('span', String(lesson.number), `tile${available && lesson === recent ? ' tile-grad' : ''}`); tile.setAttribute('aria-hidden', 'true');
-    if (available && lesson !== recent) tile.style.background = tileColor(lesson.number);
-    const details = text('span', '', 'row-text');
-    details.append(available ? japanese('strong', lessonTitle(lesson), null) : text('strong', `第 ${lesson.number} 课`));
-    details.append(text('small', available ? lessonSummary(lesson) : '需更新 · 请导入新版文型、例文、会话课程包'));
-    row.append(tile, details, icon('chevron', 'chevron'));
-    row.setAttribute('aria-label', `第 ${lesson.number} 课，${available ? lessonTitle(lesson) : '需要更新'}${lesson === recent ? '，上次学到这里' : ''}`);
-    if (available) row.addEventListener('click', () => openLesson(lesson));
-    else row.addEventListener('click', () => {
-      notice('本机保存的是旧版问题音频包。请导入新版文型、例文、会话课程包，原有内容不会作为新版播放。');
-      requestImport();
-    });
-    list.append(row);
+  const books = $('books'), pending = $('pending-list');
+  books.replaceChildren(); pending.replaceChildren();
+  for (const [bookIndex, book] of state.books.entries()) {
+    const inBook = known.filter(lesson => lesson.number >= book.from && lesson.number <= book.to).sort((a, b) => a.number - b.number);
+    const missing = [];
+    for (let number = book.from; number <= book.to; number++) if (!inBook.some(lesson => lesson.number === number)) missing.push(number);
+    if (missing.length) {
+      const row = text('div', '', 'row pending-row');
+      const tile = text('span', missing.length > 1 ? `${missing[0]}+` : String(missing[0]), 'tile tile-muted'); tile.setAttribute('aria-hidden', 'true');
+      const details = text('span', '', 'row-text'); details.append(text('strong', rangesLabel(missing)), text('small', `${book.short} · 共 ${missing.length} 课`));
+      const button = text('button', '导入', 'pill-button soft import-trigger'); button.type = 'button';
+      button.setAttribute('aria-label', `导入${book.short}的课程包`); button.disabled = state.importing;
+      button.addEventListener('click', requestImport);
+      row.append(tile, details, button); pending.append(row);
+    }
+    if (!inBook.length) continue;
+    const section = text('section', '', 'book'), headId = `book-${bookIndex}`;
+    section.setAttribute('aria-labelledby', headId);
+    const head = text('div', '', 'section-head'), title = text('h2', book.title); title.id = headId;
+    head.append(title, text('p', `第二版 · 已导入 ${inBook.filter(currentLesson).length} 课，共 ${book.to - book.from + 1} 课`));
+    const list = text('div', '', 'card list'); list.setAttribute('aria-label', `${book.short}已导入的课程`);
+    for (const lesson of inBook) {
+      const available = currentLesson(lesson);
+      const row = text('button', '', `lesson-row row${available ? '' : ' legacy'}`); row.type = 'button';
+      const tile = text('span', String(lesson.number), `tile${available && lesson === recent ? ' tile-grad' : ''}`); tile.setAttribute('aria-hidden', 'true');
+      if (available && lesson !== recent) tile.style.background = tileColor(lesson.number);
+      const details = text('span', '', 'row-text');
+      details.append(available ? japanese('strong', lessonTitle(lesson), null) : text('strong', `第 ${lesson.number} 课`));
+      details.append(text('small', available ? lessonSummary(lesson) : '需更新 · 请导入新版文型、例文、会话课程包'));
+      row.append(tile, details, icon('chevron', 'chevron'));
+      row.setAttribute('aria-label', `第 ${lesson.number} 课，${available ? lessonTitle(lesson) : '需要更新'}${lesson === recent ? '，上次学到这里' : ''}`);
+      if (available) row.addEventListener('click', () => openLesson(lesson));
+      else row.addEventListener('click', () => {
+        notice('本机保存的是旧版问题音频包。请导入新版文型、例文、会话课程包，原有内容不会作为新版播放。');
+        requestImport();
+      });
+      list.append(row);
+    }
+    section.append(head, list); books.append(section);
   }
-  const missing = [];
-  for (let number = 1; number <= state.totalLessons; number++) if (!known.some(lesson => lesson.number === number)) missing.push(number);
-  $('pending').hidden = setup || !known.length || !missing.length;
-  if (missing.length) {
-    $('pending-title').textContent = rangesLabel(missing); $('pending-detail').textContent = `共 ${missing.length} 课`;
-    $('pending-tile').textContent = missing.length > 1 ? `${missing[0]}+` : String(missing[0]);
-  }
+  books.hidden = setup || !known.length;
+  $('pending').hidden = setup || !known.length || !pending.children.length;
   renderContinue();
   updateOfflineLabel();
 }
@@ -276,7 +300,7 @@ function renderContinue() {
   $('continue-tile').textContent = String(lesson.number);
   $('continue-eyebrow').textContent = `继续学习 · 第 ${lesson.number} 课`;
   $('continue-title').textContent = lessonTitle(lesson);
-  $('continue-detail').textContent = Number.isFinite(saved?.time) && saved.time > 0 ? `${groupName(track)} · 停在 ${formatTime(saved.time)}` : '从文型开始';
+  $('continue-detail').textContent = Number.isFinite(saved?.time) && saved.time > 0 ? `${groupName(track)} · 停在 ${formatTime(saved.time - trackRange(track).start)}` : '从文型开始';
   const playing = state.lesson === lesson && !audio.paused && !audio.ended && state.scope !== 'vocabulary';
   setIcon($('continue-play'), playing ? 'pause' : 'play');
   $('continue-play').setAttribute('aria-label', playing ? '暂停' : `继续播放第 ${lesson.number} 课`);
@@ -467,7 +491,7 @@ function renderSections() {
       else selectTrack(index, true, 0, true, { scope: 'group' });
     });
     groupButtons.push(play);
-    heading.append(title, text('span', `${track.lines.length} 句 · ${formatTime(track.duration)}`, 'group-meta'), play);
+    heading.append(title, text('span', `${track.lines.length} 句 · ${formatTime(trackLength(track))}`, 'group-meta'), play);
     const numbered = track.type !== 'conversation';
     const lines = text('div', '', `card list sentence-list${numbered ? ' numbered' : ''}`);
     let pair = 0;
@@ -731,9 +755,9 @@ function selectTrack(index, play = false, start = 0, savePrevious = true, option
     if (!line) return;
     state.segment = { start: line.start, end: line.end, lineIndex: options.lineIndex, version, finishing: false };
     start = line.start;
-  }
+  } else if (isRanged(track) && !(start >= track.start && start < track.end - 0.05)) start = track.start;
   loadAudioSelection(track, start, version);
-  audio.loop = state.scope !== 'vocabulary' && state.mode === 'single' && !state.segment;
+  audio.loop = nativeLoop();
   $('play').disabled = false;
   updateGroupNavigation();
   $('previous').setAttribute('aria-label', '上一组音频'); $('next').setAttribute('aria-label', '下一组音频');
@@ -750,7 +774,9 @@ function playAudio() {
   if (!currentLesson(state.lesson) || state.scope === 'vocabulary' && !selectedWord()) return;
   openingLesson++;
   if (!navigator.serviceWorker?.controller) { error('本机离线播放器尚未就绪，请联网重新打开 App 后再播放。'); return; }
+  const range = groupRange();
   if (state.segment && audio.readyState >= 1 && (audio.currentTime >= state.segment.end - 0.01 || audio.currentTime < state.segment.start)) audio.currentTime = state.segment.start;
+  else if (!state.segment && range && audio.readyState >= 1 && (audio.currentTime >= range.end - 0.01 || audio.currentTime < range.start)) audio.currentTime = range.start;
   else if (audio.ended) audio.currentTime = 0;
   playbackWanted = true; claimPlaybackSession();
   const version = selectionVersion, loadVersion = mediaLoadVersion; hideError(); notice('');
@@ -767,7 +793,7 @@ function claimPlaybackSession() { try { if (navigator.audioSession && navigator.
 function pausePlayback() { openingLesson++; playbackWanted = false; audio.pause(); }
 function togglePlayback() { if (audio.paused || audio.ended) playAudio(); else pausePlayback(); }
 function setMode(mode) {
-  state.mode = ['single', 'repeat'].includes(mode) ? mode : 'lesson'; audio.loop = state.scope !== 'vocabulary' && state.mode === 'single' && !state.segment;
+  state.mode = ['single', 'repeat'].includes(mode) ? mode : 'lesson'; audio.loop = nativeLoop();
   for (const button of document.querySelectorAll('[data-mode]')) button.setAttribute('aria-pressed', String(button.dataset.mode === state.mode));
   preference('mode', state.mode); updateGroupNavigation(); updateIndicators(); updateModeHint();
 }
@@ -793,10 +819,39 @@ function finishSentence(version = selectionVersion) {
     segment.finishing = false; updatePlayback(); updateProgress();
   }
 }
+// A group ends at its file's end, or at its range end when 文型 and 例文 share a recording.
+function groupFinished() {
+  const start = groupRange()?.start || 0;
+  if (state.mode === 'single') { audio.currentTime = start; if (audio.paused || audio.ended) playAudio(); else armSentenceStop(); return; }
+  if (state.mode === 'repeat' && state.scope === 'lesson') { moveGroup(1); return; }
+  const next = state.scope === 'lesson' ? nextAfterEnd(state.track, state.lesson.tracks.length, state.mode) : null;
+  if (next !== null) { selectTrack(next, true, 0, true, { scope: 'lesson' }); return; }
+  if (!audio.paused) pausePlayback();
+  playbackWanted = false; savePosition();
+  notice(state.scope === 'lesson' ? '文型、例文、会话已全部播放完。' : `${groupName(currentTrack())}已播放完。`);
+}
+let rangeFinishing = false;
+function finishRange() {
+  if (!groupRange() || state.segment || rangeFinishing || audio.paused) return;
+  rangeFinishing = true; clearTimeout(sentenceTimer);
+  try { groupFinished(); } finally { rangeFinishing = false; }
+}
+function armRangeStop() {
+  const range = groupRange();
+  if (!range || audio.paused || audio.ended || audio.readyState < 1 || state.seeking) return;
+  const remaining = range.end - audio.currentTime;
+  if (remaining <= 0.008) { finishRange(); return; }
+  const version = selectionVersion;
+  sentenceTimer = setTimeout(() => {
+    if (version !== selectionVersion || audio.paused) return;
+    if (audio.currentTime >= range.end - 0.025) finishRange(); else armRangeStop();
+  }, Math.max(10, remaining * 1000 / (audio.playbackRate || 1)));
+}
 function armSentenceStop() {
   clearTimeout(sentenceTimer); sentenceTimer = undefined;
   const segment = state.segment;
-  if (!segment || audio.paused || audio.ended || audio.readyState < 1 || segment.finishing || state.seeking) return;
+  if (!segment) { armRangeStop(); return; }
+  if (audio.paused || audio.ended || audio.readyState < 1 || segment.finishing || state.seeking) return;
   const remaining = segment.end - audio.currentTime;
   if (remaining <= 0.008) { finishSentence(segment.version); return; }
   sentenceTimer = setTimeout(() => {
@@ -813,14 +868,15 @@ function updatePlayback() {
 }
 function updateProgress() {
   const duration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : playbackResource()?.duration || 0;
-  const start = state.segment?.start || 0, end = state.segment?.end || duration;
+  const range = groupRange(), origin = displayOrigin();
+  const start = state.segment ? state.segment.start : range ? range.start : 0, end = state.segment ? state.segment.end : range ? range.end : duration;
   const position = Math.max(start, Math.min(audio.currentTime || 0, end));
   if (!state.seeking) {
     $('seek').min = String(start); $('seek').max = String(end || 1); $('seek').value = String(position);
-    $('elapsed').textContent = formatTime(state.scope === 'vocabulary' ? position - start : position);
+    $('elapsed').textContent = formatTime(position - origin);
   }
   $('duration').textContent = `-${formatTime(Math.max(0, end - position))}`;
-  $('seek').setAttribute('aria-valuetext', `${formatTime(state.scope === 'vocabulary' ? position - start : position)}，共 ${formatTime(state.scope === 'vocabulary' ? end - start : end)}`);
+  $('seek').setAttribute('aria-valuetext', `${formatTime(position - origin)}，共 ${formatTime(end - origin)}`);
   updateIndicators(); updateMediaPosition();
   if (Date.now() - lastSave > 5000) savePosition();
 }
@@ -835,13 +891,14 @@ function updateMetadata() {
 }
 function updateMediaPosition() {
   if (!navigator.mediaSession?.setPositionState || !Number.isFinite(audio.duration) || !audio.duration) return;
-  const start = state.scope === 'vocabulary' ? state.segment?.start || 0 : 0;
-  const duration = state.scope === 'vocabulary' && state.segment ? state.segment.end - start : audio.duration;
+  const range = groupRange(), start = displayOrigin();
+  const duration = state.scope === 'vocabulary' && state.segment ? state.segment.end - start : range ? range.end - range.start : audio.duration;
   try { navigator.mediaSession.setPositionState({ duration, playbackRate: 1, position: Math.max(0, Math.min((audio.currentTime || 0) - start, duration)) }); } catch { /* Unsupported action must not disable playback. */ }
 }
 function seekTo(position) {
   if (!Number.isFinite(position) || !Number.isFinite(audio.duration)) return;
-  const min = state.segment?.start || 0, max = state.segment?.end || audio.duration;
+  const range = groupRange();
+  const min = state.segment ? state.segment.start : range ? range.start : 0, max = state.segment ? state.segment.end : range ? range.end : audio.duration;
   audio.currentTime = Math.max(min, Math.min(position, max)); updateProgress(); armSentenceStop();
 }
 function updateGroupNavigation() {
@@ -875,8 +932,8 @@ function moveGroup(delta) {
 function installMediaActions() {
   if (!('mediaSession' in navigator)) return;
   const handlers = { play: playAudio, pause: pausePlayback, previoustrack: () => moveGroup(-1), nexttrack: () => moveGroup(1),
-    seekto: details => seekTo(details.seekTime + (state.scope === 'vocabulary' ? state.segment?.start || 0 : 0)), seekbackward: details => seekTo(audio.currentTime - (details.seekOffset || 10)),
-    seekforward: details => seekTo(audio.currentTime + (details.seekOffset || 10)), stop: () => { pausePlayback(); seekTo(state.segment?.start || 0); } };
+    seekto: details => seekTo(details.seekTime + displayOrigin()), seekbackward: details => seekTo(audio.currentTime - (details.seekOffset || 10)),
+    seekforward: details => seekTo(audio.currentTime + (details.seekOffset || 10)), stop: () => { pausePlayback(); seekTo(state.segment ? state.segment.start : groupRange()?.start || 0); } };
   for (const [action, callback] of Object.entries(handlers)) { try { navigator.mediaSession.setActionHandler(action, callback); } catch { /* Per-action support varies. */ } }
 }
 
@@ -1024,14 +1081,15 @@ $('app-version').textContent = APP_VERSION;
 $('package-file').addEventListener('change', event => importFile(event.target.files[0]));
 $('seek').addEventListener('input', () => {
   state.seeking = true; clearTimeout(sentenceTimer);
-  const value = Number($('seek').value), min = Number($('seek').min);
-  $('elapsed').textContent = formatTime(state.scope === 'vocabulary' ? value - min : value);
+  const value = Number($('seek').value);
+  $('elapsed').textContent = formatTime(value - displayOrigin());
 });
 $('seek').addEventListener('change', () => { state.seeking = false; try { seekTo(Number($('seek').value)); } catch { error('暂时无法定位，请等待音频载入后重试。'); } savePosition(); });
 for (const event of ['pointercancel', 'touchcancel', 'blur']) $('seek').addEventListener(event, () => { if (state.seeking) { state.seeking = false; updateProgress(); armSentenceStop(); } });
 for (const event of ['play', 'pause', 'ended']) audio.addEventListener(event, updatePlayback);
 for (const event of ['timeupdate', 'loadedmetadata', 'durationchange', 'seeked']) audio.addEventListener(event, () => {
   if (state.segment && !audio.paused && audio.currentTime >= state.segment.end - 0.008) finishSentence();
+  else if (!state.segment && !audio.paused && groupRange() && audio.currentTime >= groupRange().end - 0.008) finishRange();
   updateProgress();
 });
 audio.addEventListener('playing', armSentenceStop); audio.addEventListener('seeked', armSentenceStop);
@@ -1040,11 +1098,7 @@ audio.addEventListener('ended', () => {
   if (!state.lesson || !audio.ended || !playbackWanted) return;
   if (state.segment) { finishSentence(); return; }
   if (state.scope === 'vocabulary') return;
-  if (state.mode === 'single') { audio.currentTime = 0; playAudio(); return; }
-  if (state.mode === 'repeat' && state.scope === 'lesson') { moveGroup(1); return; }
-  const next = state.scope === 'lesson' ? nextAfterEnd(state.track, state.lesson.tracks.length, state.mode) : null;
-  if (next !== null) selectTrack(next, true, 0, true, { scope: 'lesson' });
-  else { playbackWanted = false; savePosition(); notice(state.scope === 'lesson' ? '文型、例文、会话已全部播放完。' : `${groupName(state.lesson.tracks[state.track])}已播放完。`); }
+  groupFinished();
 });
 audio.addEventListener('error', () => {
   clearTimeout(sentenceTimer);
@@ -1068,7 +1122,10 @@ async function boot() {
     const problem = browserSupport(); if (problem) { showSetup(problem); return; }
     state.lessons = await allLessons();
     const catalog = await fetch(new URL('data/catalog.json', BASE)).then(response => { if (!response.ok) throw new Error(); return response.json(); }).catch(() => null);
-    if (Number.isInteger(catalog?.lessonCount)) state.totalLessons = Math.max(1, Math.min(25, catalog.lessonCount));
+    const books = Array.isArray(catalog?.books) ? catalog.books.filter(book => typeof book?.title === 'string' && typeof book.short === 'string' &&
+      Number.isInteger(book.from) && Number.isInteger(book.to) && book.from >= 1 && book.from <= book.to && book.to <= 50) : [];
+    if (books.length) state.books = books;
+    state.totalLessons = Math.max(...state.books.map(book => book.to));
     renderLibrary(); if (!await prepareOffline()) return;
     const requested = location.hash.slice(1) || preference('lastLesson');
     const selected = state.lessons.find(lesson => lesson.id === requested);
